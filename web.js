@@ -45,9 +45,9 @@ export function makeDebounce(on = 2, off = 4) {
   };
 }
 
-/** Normalized video point → screen px, for a video shown object-fit: cover and mirrored. */
-export function toScreen(p, vw, vh, W, H, mirror = true) {
-  const s = Math.max(W / vw, H / vh);
+/** Normalized video point → screen px, for a video shown object-fit: cover, mirrored, and zoomed about the center. */
+export function toScreen(p, vw, vh, W, H, mirror = true, zoom = 1) {
+  const s = Math.max(W / vw, H / vh) * zoom;
   const x = p.x * vw * s + (W - vw * s) / 2;
   return { x: mirror ? W - x : x, y: p.y * vh * s + (H - vh * s) / 2 };
 }
@@ -72,9 +72,9 @@ export function rayToEdge(o, d, W, H) {
 }
 
 /** Detector box (video px) → screen rect {x, y, w, h}, same cover + mirror as toScreen. */
-export function boxToScreen(bb, vw, vh, W, H, mirror = true) {
-  const a = toScreen({ x: bb.originX / vw, y: bb.originY / vh }, vw, vh, W, H, mirror);
-  const b = toScreen({ x: (bb.originX + bb.width) / vw, y: (bb.originY + bb.height) / vh }, vw, vh, W, H, mirror);
+export function boxToScreen(bb, vw, vh, W, H, mirror = true, zoom = 1) {
+  const a = toScreen({ x: bb.originX / vw, y: bb.originY / vh }, vw, vh, W, H, mirror, zoom);
+  const b = toScreen({ x: (bb.originX + bb.width) / vw, y: (bb.originY + bb.height) / vh }, vw, vh, W, H, mirror, zoom);
   return { x: Math.min(a.x, b.x), y: a.y, w: Math.abs(b.x - a.x), h: b.y - a.y };
 }
 
@@ -112,6 +112,19 @@ export function pickTarget(o, d, boxes, minDist = 40) {
   return { point, index: best.index, u: (point.x - b.x) / b.w, v: (point.y - b.y) / b.h };
 }
 
+/**
+ * The box a point landed in: the smallest one containing it, skipping boxes around the
+ * hand (you, or a cup you hold). -1 if none.
+ */
+export function boxAt(p, boxes, hand) {
+  let best = -1;
+  boxes.forEach((b, i) => {
+    if (!contains(b, p) || contains(b, hand)) return;
+    if (best < 0 || b.w * b.h < boxes[best].w * boxes[best].h) best = i;
+  });
+  return best;
+}
+
 export function iou(a, b) {
   const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
   const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
@@ -131,12 +144,12 @@ export function matchBox(box, label, dets) {
   return best;
 }
 
-/** The little web that splats where the strand hits: spokes fanned back toward the shooter, two rings. */
-export function makeSplat(at, inward, rand = Math.random) {
+/** The little web that splats where the strand hits: spokes fanned back toward the shooter, two rings. `size` < 1 for far away. */
+export function makeSplat(at, inward, rand = Math.random, size = 1) {
   const base = Math.atan2(inward.y, inward.x);
   const spokes = Array.from({ length: 7 }, (_, i) => {
     const a = base + (i / 6 - 0.5) * 2.4 + (rand() - 0.5) * 0.25;
-    const len = 16 + rand() * 14;
+    const len = (16 + rand() * 14) * size;
     return { x: at.x + Math.cos(a) * len, y: at.y + Math.sin(a) * len };
   });
   const ring = (f) => spokes.map((s) => lerp(at, s, f));

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   isShooterPose, makeDebounce, toScreen, handAim, rayToEdge, makeSplat, fade, Rope,
-  boxToScreen, rayBox, pickTarget, iou, matchBox,
+  boxToScreen, rayBox, pickTarget, iou, matchBox, boxAt,
 } from "./web.js";
 
 // Synthetic upright hand (fingers pointing up, wrist at the bottom), normalized coords.
@@ -139,4 +139,29 @@ test("matchBox follows the same object, ignores other labels", () => {
   assert.equal(matchBox(cup, "cup", dets), dets[1]);
   assert.equal(matchBox(cup, "cup", dets.slice(2)), null);
   assert.equal(iou(cup, cup), 1);
+});
+
+test("toScreen zoom: the center stays put, everything else spreads out from it", () => {
+  const c = toScreen({ x: 0.5, y: 0.5 }, 1280, 720, 1280, 720, true, 2);
+  assert.deepEqual(c, { x: 640, y: 360 });
+  const p = toScreen({ x: 0.75, y: 0.75 }, 1280, 720, 1280, 720, false, 2);
+  assert.deepEqual(p, { x: 1280, y: 720 }); // a quarter in from the corner → the corner at 2×
+});
+
+test("boxAt: smallest box holding the point, never the one around the hand", () => {
+  const room = { x: 0, y: 0, w: 1000, h: 1000 }, person = { x: 0, y: 0, w: 300, h: 1000 };
+  const shelf = { x: 500, y: 100, w: 300, h: 300 }, book = { x: 600, y: 200, w: 50, h: 50 };
+  const hand = { x: 100, y: 500 };
+  assert.equal(boxAt({ x: 620, y: 220 }, [room, person, shelf, book], hand), 3); // book, not shelf; room holds the hand
+  assert.equal(boxAt({ x: 620, y: 220 }, [person, shelf, book], hand), 2);
+  assert.equal(boxAt({ x: 520, y: 380 }, [person, shelf, book], hand), 1);
+  assert.equal(boxAt({ x: 900, y: 900 }, [person, shelf, book], hand), -1);
+  assert.equal(boxAt({ x: 200, y: 500 }, [person, shelf, book], hand), -1); // on yourself
+});
+
+test("makeSplat size shrinks the splat", () => {
+  const r = () => 0.5;
+  const big = makeSplat({ x: 0, y: 0 }, { x: 1, y: 0 }, r), small = makeSplat({ x: 0, y: 0 }, { x: 1, y: 0 }, r, 0.5);
+  const len = (s) => Math.hypot(s.spokes[0].x, s.spokes[0].y);
+  assert.ok(Math.abs(len(small) - len(big) / 2) < 1e-9);
 });
