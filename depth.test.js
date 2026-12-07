@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { focal, handDistance, aimTilt, palmCenter, sampleDisparity, depthScale, marchRay } from "./depth.js";
+import { HFOV, focal, handDistance, aimTilt, palmCenter, sampleDisparity, depthScale, marchRay } from "./depth.js";
 
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg ?? ""} ${a} vs ${b}`);
 
@@ -11,9 +11,9 @@ function hand(len, dz = 0) {
   return lm;
 }
 
-test("90° field of view: focal length is half the frame width, times the camera's zoom", () => {
-  near(focal(1000), 500, 1e-9);
-  near(focal(1000, 2), 1000, 1e-9);
+test("focal length: half the frame over tan(half the field of view), times the camera's zoom", () => {
+  near(focal(1000), 500 / Math.tan(HFOV / 2), 1e-9);
+  near(focal(1000, 2), 1000 / Math.tan(HFOV / 2), 1e-9);
 });
 
 test("hand distance from palm size: 9 cm palm, 90 px at f = 1000 px → 1 m", () => {

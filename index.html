@@ -35,7 +35,10 @@
     position: fixed; inset: 0; display: grid; place-content: center; gap: 28px;
     text-align: center; background: #0a0a0b;
   }
-  #intro h1 { font-weight: 200; font-size: 44px; letter-spacing: 0.42em; margin-right: -0.42em; }
+  #intro h1 {
+    font-weight: 200; font-size: clamp(24px, 4.5vw, 42px); letter-spacing: 0.06em; line-height: 1.3;
+    max-width: 18ch; justify-self: center; text-wrap: balance;
+  }
   #intro p { color: var(--dim); }
   #start {
     justify-self: center; font: inherit; letter-spacing: 0.2em; text-transform: lowercase;
@@ -94,24 +97,23 @@
 <div class="hud" id="hint" hidden>
   <div id="howto">fold middle + ring fingers to shoot &nbsp;·&nbsp; relax your hand to let go</div>
   <div id="controls" class="label">
-    <button id="clearBtn">clear</button>·<button id="guidesBtn">guides on</button>·<button id="soundBtn">sound on</button>·<button id="suitBtn">suit on</button>·<label>zoom<input id="zoom" type="range" min="1" max="3" step="0.05" value="1"><span id="zoomVal">1.0×</span></label>·<label>color<input id="tone" type="range" min="0" max="100" value="0">gray</label>
+    <button id="soundBtn">sound on</button>·<label>zoom<input id="zoom" type="range" min="1" max="4" step="0.05" value="2"><span id="zoomVal">2.0×</span></label>·<label>color<input id="tone" type="range" min="0" max="100" value="0">gray</label>
   </div>
 </div>
 
 <section id="intro">
-  <h1>thwip</h1>
-  <p>a web shooter for your webcam</p>
+  <h1>With great power comes great responsibility</h1>
   <button id="start">start camera</button>
   <p id="error" hidden></p>
 </section>
 
 <script type="module">
-import { FilesetResolver, HandLandmarker, ObjectDetector, ImageSegmenter, PoseLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+import { FilesetResolver, HandLandmarker, ObjectDetector } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 import {
   SHOT_SPEED, isShooterPose, makeDebounce, toScreen, handAim, rayToEdge, makeSplat, fade, Rope,
   boxToScreen, pickTarget, matchBox, boxAt,
 } from "./web.js";
-import { suitMask, chestOf, suitFromPose, neckBaseOf } from "./suit.js";
+import { soundStart, panAt } from "./sound.js";
 import { focal, handDistance, aimTilt, palmCenter, sampleDisparity, depthScale, marchRay } from "./depth.js";
 
 const $ = (id) => document.getElementById(id);
@@ -119,8 +121,8 @@ const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
 const MAX_WEBS = 16, TIPS = [4, 8, 12, 16, 20];
 const DETECT_EVERY = 3; // object detection is the slow part; every 3rd camera frame (~10/s) is plenty
 
-let landmarker, detector, segmenter, poser, W = 0, H = 0, lastVideoTime = -1, lastNow = 0, frameCount = 0;
-let showGuides = true, shots = 0;
+let landmarker, detector, W = 0, H = 0, lastVideoTime = -1, lastNow = 0, frameCount = 0;
+let shots = 0;
 const hands = new Map(); // handedness label → { pose, aim, tips, web }
 let objects = [];        // latest detections: { label, box: screen rect }
 let webs = [];           // { phase: flying|attached|loose, start, dir, travelled, length, target, anchor, obj, hand, rope, splat, age }
@@ -140,22 +142,90 @@ function resize() {
 addEventListener("resize", resize);
 
 // ---- sound ----
-// Synthesized, no audio files. "thwip" is a breath ("th"), a vowel whose formants sweep
-// up ("wi"), then a sudden stop ("p"): noise through two resonant band-passes rising
-// together, a puff of high air before them and a low whoosh after.
+// Recordings, CC0 from freesound.org (sounds/CREDITS.md): two takes of the shot, one picked
+// at random and pitched a little each time so it never repeats exactly, and a wet splat
+// when the web lands, quieter and more echoey the farther away. Panned to where it happens,
+// through a short synthetic room. Until the files have loaded, the shot is synthesized.
 
-let audio = null, noise = null, soundOn = true;
+const SOUNDS = { thwip: ["sounds/thwip-1.mp3", "sounds/thwip-2.mp3"], splat: ["sounds/splat.mp3"] };
+let audio = null, noise = null, soundOn = true, samples = null, room = null;
 
 // iOS only lets audio start inside a tap, so this runs at the top of tap handlers.
 function unlockAudio() {
   if (navigator.audioSession) navigator.audioSession.type = "playback"; // Safari 17+: play even in silent mode
   audio ??= new (window.AudioContext || window.webkitAudioContext)();
   if (audio.state !== "running") audio.resume();
+  if (!samples) loadSounds();
+}
+
+// Each recording as { buffer, offset, gain }: where it really starts and how loud to play it.
+async function loadSounds() {
+  samples = {};
+  room = makeRoom();
+  await Promise.all(Object.entries(SOUNDS).map(async ([name, urls]) => {
+    const takes = await Promise.all(urls.map(async (url) => {
+      try {
+        const buffer = await audio.decodeAudioData(await (await fetch(url)).arrayBuffer());
+        const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
+        return { buffer, ...soundStart(channels, buffer.sampleRate) };
+      } catch { return null; }
+    }));
+    samples[name] = takes.filter(Boolean);
+  }));
+}
+
+// A small room: half a second of decaying stereo noise as the reverb's impulse response.
+function makeRoom() {
+  const len = Math.round(audio.sampleRate * 0.5), ir = audio.createBuffer(2, len, audio.sampleRate);
+  for (let c = 0; c < 2; c++) {
+    const d = ir.getChannelData(c);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len) ** 4;
+  }
+  const conv = audio.createConvolver();
+  conv.buffer = ir;
+  conv.connect(audio.destination);
+  return conv;
+}
+
+function play(s, { rate = 1, gain = 1, pan = 0, wet = 0.15 }) {
+  const src = audio.createBufferSource(), level = audio.createGain(), send = audio.createGain();
+  src.buffer = s.buffer;
+  src.playbackRate.value = rate;
+  level.gain.value = gain * s.gain;
+  send.gain.value = wet;
+  let out = src.connect(level);
+  if (audio.createStereoPanner) {
+    const p = audio.createStereoPanner();
+    p.pan.value = pan;
+    out = out.connect(p);
+  }
+  out.connect(audio.destination);
+  out.connect(send).connect(room);
+  src.start(audio.currentTime, s.offset);
+}
+
+/** The shot, from screen x. */
+function thwip(x) {
+  if (!soundOn || audio?.state !== "running") return;
+  const takes = samples?.thwip;
+  if (!takes?.length) return synthThwip();
+  const take = takes[Math.floor(Math.random() * takes.length)];
+  play(take, { rate: 0.94 + Math.random() * 0.14, gain: 0.85 + Math.random() * 0.15, pan: panAt(x, W) });
+}
+
+/** The web landing at screen x; size is 1 close by, down to 0.35 far away (from depth). */
+function splatSound(x, size) {
+  if (!soundOn || audio?.state !== "running" || !samples?.splat?.length) return;
+  play(samples.splat[0], {
+    rate: 0.92 + Math.random() * 0.16, gain: 0.3 + 0.6 * size, pan: panAt(x, W), wet: 0.1 + 0.35 * (1 - size),
+  });
 }
 addEventListener("pointerdown", () => { if (audio) unlockAudio(); }); // back from the background
 
-function thwip() {
-  if (!soundOn || audio?.state !== "running") return;
+// Fallback until the recordings load. "thwip" is a breath ("th"), a vowel whose formants
+// sweep up ("wi"), then a sudden stop ("p"): noise through two resonant band-passes rising
+// together, a puff of high air before them and a low whoosh after.
+function synthThwip() {
   const t = audio.currentTime;
   if (!noise) {
     noise = audio.createBuffer(1, audio.sampleRate * 0.6, audio.sampleRate);
@@ -190,12 +260,7 @@ function thwip() {
 
 // ---- controls (buttons for iPad, keys for laptops) ----
 
-function toggleGuides() { showGuides = !showGuides; $("guidesBtn").textContent = `guides ${showGuides ? "on" : "off"}`; }
 function toggleSound() { soundOn = !soundOn; $("soundBtn").textContent = `sound ${soundOn ? "on" : "off"}`; }
-function toggleSuit() { suitOn = !suitOn; suitReady = false; $("suitBtn").textContent = `suit ${suitOn ? "on" : "off"}`; }
-$("clearBtn").onclick = clearWebs;
-$("suitBtn").onclick = toggleSuit;
-$("guidesBtn").onclick = toggleGuides;
 $("soundBtn").onclick = toggleSound;
 
 // color ↔ gray slider: 0 = true color, 100 = gray and dim (the webs stand out most). Remembered per device.
@@ -210,30 +275,28 @@ tone.oninput = applyTone;
 applyTone();
 // zoom slider: the camera's own zoom where it has one (then the models see the zoomed
 // picture too, so small things are easier to find), else a digital crop of the screen.
+// Starts at 2×: an ultrawide front camera (~110° across) zoomed to what a normal one sees.
 const zoomInput = $("zoom");
 let zoom = 1, camZoom = 1; // zoom: digital, applied on screen; camZoom: the camera's, for the depth math
 function setupZoom(track) {
   const caps = track.getCapabilities?.().zoom;
   const cam = caps && caps.min > 0 && caps.max > caps.min ? caps : null;
-  zoomInput.max = cam ? Math.min(cam.max / cam.min, 5) : 3;
-  zoomInput.value = Math.min(+localStorage.getItem("thwip.zoom") || 1, +zoomInput.max);
-  zoomInput.oninput = () => {
+  zoomInput.max = cam ? Math.min(cam.max / cam.min, 5) : 4;
+  zoomInput.value = Math.min(+localStorage.getItem("thwip.zoomLevel") || 2, +zoomInput.max);
+  const apply = () => {
     const z = +zoomInput.value;
     if (cam) { camZoom = z; track.applyConstraints({ advanced: [{ zoom: cam.min * z }] }).catch(() => {}); }
     else zoom = z;
     video.style.transform = `scale(${-zoom}, ${zoom})`; // mirrored, like the stylesheet's scaleX(-1)
     $("zoomVal").textContent = `${z.toFixed(1)}×`;
-    localStorage.setItem("thwip.zoom", z);
     clearWebs(); // their anchors belong to the old view
   };
-  zoomInput.oninput();
+  zoomInput.oninput = () => { apply(); localStorage.setItem("thwip.zoomLevel", zoomInput.value); };
+  apply();
 }
 
 addEventListener("keydown", (e) => {
-  if (e.key === "c") clearWebs();
-  if (e.key === "h") toggleGuides();
   if (e.key === "m") toggleSound();
-  if (e.key === "s") toggleSuit();
 });
 
 // ---- start ----
@@ -248,19 +311,6 @@ const detectorOptions = (delegate) => ({
   baseOptions: { modelAssetPath: OBJECT_MODEL, delegate }, runningMode: "VIDEO", scoreThreshold: 0.4, maxResults: 6,
 });
 
-// Multiclass selfie segmenter: hair, body skin, face skin, clothes per pixel → the suit (see suit.js).
-const SUIT_MODEL = "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite";
-const segmenterOptions = (delegate) => ({
-  baseOptions: { modelAssetPath: SUIT_MODEL, delegate }, runningMode: "VIDEO",
-  outputCategoryMask: true, outputConfidenceMasks: false,
-});
-
-// Pose: shoulders, elbows, hips, knees… → where the blue panels go (see suitFromPose).
-const POSE_MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
-const poseOptions = (delegate) => ({
-  baseOptions: { modelAssetPath: POSE_MODEL, delegate }, runningMode: "VIDEO", numPoses: 1,
-});
-
 $("start").onclick = async () => {
   unlockAudio();
   const btn = $("start");
@@ -273,25 +323,17 @@ $("start").onclick = async () => {
   try {
     const [stream, vision] = await Promise.all([
       navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false,
+        video: { facingMode: "user", width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false, // sharp enough for a digital 2× crop
       }),
       FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"),
     ]);
     // GPU is much faster; fall back to CPU where WebGL init fails (some older iPads).
-    [landmarker, detector, segmenter, poser] = await Promise.all([
+    [landmarker, detector] = await Promise.all([
       HandLandmarker.createFromOptions(vision, landmarkerOptions("GPU"))
         .catch(() => HandLandmarker.createFromOptions(vision, landmarkerOptions("CPU"))),
       // Without the detector the webs still stick to the screen edges.
       ObjectDetector.createFromOptions(vision, detectorOptions("GPU"))
         .catch(() => ObjectDetector.createFromOptions(vision, detectorOptions("CPU")))
-        .catch(() => null),
-      // Without the segmenter there is just no suit.
-      ImageSegmenter.createFromOptions(vision, segmenterOptions("GPU"))
-        .catch(() => ImageSegmenter.createFromOptions(vision, segmenterOptions("CPU")))
-        .catch(() => null),
-      // Without pose the suit is all red, placed from the face.
-      PoseLandmarker.createFromOptions(vision, poseOptions("GPU"))
-        .catch(() => PoseLandmarker.createFromOptions(vision, poseOptions("CPU")))
         .catch(() => null),
     ]);
     video.srcObject = stream;
@@ -325,14 +367,15 @@ function shoot(h) {
   const vw = video.videoWidth, vh = video.videoHeight, start = { ...h.aim.o }, boxes = objects.map((o) => o.box);
   let target, obj = null, size = 1;
   const deep = depthShot(h);
-  if (deep) {
+  const onScreen = deep && toScreen({ x: deep.x / vw, y: deep.y / vh }, vw, vh, W, H, true, zoom);
+  if (onScreen && onScreen.x >= 0 && onScreen.x <= W && onScreen.y >= 0 && onScreen.y <= H) {
     // Into the room: where the ray met a surface. On a detected object, it follows the object.
-    target = toScreen({ x: deep.x / vw, y: deep.y / vh }, vw, vh, W, H, true, zoom);
+    target = onScreen;
     const i = boxAt(target, boxes, start), b = boxes[i];
     if (b) obj = { ...objects[i], u: (target.x - b.x) / b.w, v: (target.y - b.y) / b.h };
     size = Math.max(0.35, Math.min(1, deep.z0 / deep.z)); // farther away, smaller splat
   } else {
-    // No depth yet, or the ray left the frame: an object in the line of fire, else the screen edge.
+    // No depth yet, or the ray left the picture: an object in the line of fire, else the screen edge.
     const hit = pickTarget(h.aim.o, h.aim.d, boxes);
     target = hit ? hit.point : rayToEdge(h.aim.o, h.aim.d, W, H);
     obj = hit && { ...objects[hit.index], u: hit.u, v: hit.v };
@@ -345,7 +388,7 @@ function shoot(h) {
   };
   h.web = web;
   webs.push(web);
-  thwip();
+  thwip(start.x);
   if (++shots === 2) $("howto").classList.add("quiet");
   const loose = webs.filter((w) => w.phase === "loose");
   if (webs.length > MAX_WEBS && loose.length) webs.splice(webs.indexOf(loose[0]), 1);
@@ -411,6 +454,7 @@ function update(dt) {
         w.rope = new Rope(w.anchor, end);
         w.splat = makeSplat({ ...w.anchor }, { x: -w.dir.x, y: -w.dir.y }, Math.random, w.size); // a copy: draw() shifts it by how far the anchor moved
         w.phase = w.hand ? "attached" : "loose";
+        splatSound(w.anchor.x, w.size);
         w.age = 0;
       }
     } else {
@@ -480,117 +524,6 @@ function depthShot(h) {
   return hit && { ...hit, z0 };
 }
 
-// ---- suit ----
-// Painted in video space at half resolution, then drawn over the screen with the
-// video's cover + mirror. Shading comes from the camera itself (grayscale, lifted,
-// multiplied in), so folds and shadows show through the suit.
-
-const SUIT_STEP = 2, RED = "#d0142c", BLUE = "#2a4fd0";
-const canvas2d = () => { const c = document.createElement("canvas"); return [c, c.getContext("2d")]; };
-const [suitCanvas, sctx] = canvas2d(), [maskCanvas, mctx] = canvas2d();
-const [shadeCanvas, hctx] = canvas2d(), [panelCanvas, pctx] = canvas2d();
-let suitOn = true, suitReady = false, maskImage = null, chest = null, unit = 0, poseLm = null;
-
-function segment(result) {
-  const cm = result.categoryMask;
-  const m = suitMask(cm.getAsUint8Array(), cm.width, cm.height, SUIT_STEP, neckBaseOf(poseLm));
-  if (maskCanvas.width !== m.w || maskCanvas.height !== m.h) {
-    for (const c of [suitCanvas, maskCanvas, shadeCanvas, panelCanvas]) { c.width = m.w; c.height = m.h; }
-    maskImage = mctx.createImageData(m.w, m.h);
-  }
-  const px = maskImage.data;
-  for (let i = 0; i < m.alpha.length; i++) px[i * 4 + 3] = m.alpha[i];
-  mctx.putImageData(maskImage, 0, 0);
-
-  // The web pattern is centered on the chest so it moves with you; smoothed against jitter.
-  // From the shoulders when pose sees them, else guessed from the face.
-  const panels = suitFromPose(poseLm, m.w, m.h);
-  const at = panels ?? (m.face && { chest: chestOf(m.face), unit: m.face.w });
-  if (at) {
-    const a = chest ? 0.4 : 1;
-    chest = chest ? { x: chest.x + (at.chest.x - chest.x) * a, y: chest.y + (at.chest.y - chest.y) * a } : at.chest;
-    unit = unit ? unit + (at.unit - unit) * a : at.unit;
-  }
-  paintSuit(m.w, m.h, panels, !!at);
-  suitReady = true;
-}
-
-function paintSuit(w, h, panels, spider) {
-  const c = chest ?? { x: w / 2, y: h / 2 }, u = unit || w / 8;
-
-  // Blue panels on their own layer: blue ops add blue, red ops cut it back out.
-  pctx.clearRect(0, 0, w, h);
-  pctx.fillStyle = pctx.strokeStyle = BLUE;
-  pctx.lineCap = pctx.lineJoin = "round";
-  for (const op of panels?.ops ?? []) {
-    pctx.globalCompositeOperation = op.blue ? "source-over" : "destination-out";
-    pctx.beginPath();
-    op.pts.forEach((p, i) => (i ? pctx.lineTo(p.x, p.y) : pctx.moveTo(p.x, p.y)));
-    if (op.width) { pctx.lineWidth = op.width; pctx.stroke(); } else { pctx.closePath(); pctx.fill(); }
-  }
-
-  // Shading: the camera in grayscale, lifted so dark clothes still come out red.
-  hctx.globalCompositeOperation = "source-over";
-  hctx.drawImage(video, 0, 0, w, h);
-  hctx.globalCompositeOperation = "saturation"; hctx.fillStyle = "#808080"; hctx.fillRect(0, 0, w, h);
-  hctx.globalCompositeOperation = "screen"; hctx.fillStyle = "#6e6e6e"; hctx.fillRect(0, 0, w, h);
-
-  const g = sctx;
-  g.globalCompositeOperation = "source-over";
-  g.fillStyle = RED; g.fillRect(0, 0, w, h);
-  g.strokeStyle = g.fillStyle = "#111";
-  g.lineCap = g.lineJoin = "round";
-  suitWeb(g, c, u, Math.hypot(w, h));
-  if (spider) suitSpider(g, c, u * 0.55);
-  g.drawImage(panelCanvas, 0, 0); // over the web: the blue parts have none
-  g.globalCompositeOperation = "multiply";
-  g.drawImage(shadeCanvas, 0, 0);
-  g.globalCompositeOperation = "destination-in";
-  g.drawImage(maskCanvas, 0, 0);
-}
-
-// Spokes out from the chest, rings of segments bowing in toward it.
-function suitWeb(g, c, u, reach) {
-  const SPOKES = 16, gap = u * 0.45;
-  const ang = Array.from({ length: SPOKES + 1 }, (_, i) => (i / SPOKES) * Math.PI * 2);
-  g.lineWidth = Math.max(1, u * 0.03);
-  g.beginPath();
-  for (const a of ang) { g.moveTo(c.x, c.y); g.lineTo(c.x + Math.cos(a) * reach, c.y + Math.sin(a) * reach); }
-  for (let r = gap; r < reach; r += gap) {
-    g.moveTo(c.x + r, c.y);
-    for (let i = 1; i < ang.length; i++) {
-      const mid = (ang[i - 1] + ang[i]) / 2, rb = r * 0.88;
-      g.quadraticCurveTo(c.x + Math.cos(mid) * rb, c.y + Math.sin(mid) * rb, c.x + Math.cos(ang[i]) * r, c.y + Math.sin(ang[i]) * r);
-    }
-  }
-  g.stroke();
-}
-
-function suitSpider(g, c, s) {
-  const p = (x, y) => [c.x + x * s, c.y + y * s];
-  g.beginPath(); g.ellipse(...p(0, 0.05), 0.13 * s, 0.32 * s, 0, 0, Math.PI * 2); g.fill();
-  g.beginPath(); g.arc(...p(0, -0.36), 0.12 * s, 0, Math.PI * 2); g.fill();
-  g.lineWidth = 0.06 * s;
-  g.beginPath();
-  // [start, knee, foot] for the right side; the left side mirrors it
-  for (const leg of [[[0.08, -0.2], [0.38, -0.45], [0.42, -0.9]], [[0.1, -0.08], [0.48, -0.2], [0.62, -0.5]],
-                     [[0.1, 0.06], [0.48, 0.22], [0.62, 0.58]], [[0.08, 0.2], [0.38, 0.48], [0.44, 0.95]]]) {
-    for (const side of [1, -1]) {
-      const [a, b, f] = leg.map(([x, y]) => p(x * side, y));
-      g.moveTo(...a); g.lineTo(...b); g.lineTo(...f);
-    }
-  }
-  g.stroke();
-}
-
-function drawSuit() {
-  const vw = video.videoWidth, vh = video.videoHeight, s = Math.max(W / vw, H / vh) * zoom;
-  ctx.save();
-  ctx.translate(W, 0); ctx.scale(-1, 1); // mirrored, like the video
-  ctx.drawImage(suitCanvas, (W - vw * s) / 2, (H - vh * s) / 2, vw * s, vh * s);
-  ctx.restore();
-}
-
 // ---- drawing ----
 
 function strand(pts) {
@@ -623,7 +556,6 @@ function splat({ at, spokes, rings }) {
 
 function draw() {
   ctx.clearRect(0, 0, W, H);
-  if (suitOn && suitReady) drawSuit();
   ctx.lineCap = "round"; ctx.lineJoin = "round";
 
   for (const w of webs) {
@@ -647,7 +579,6 @@ function draw() {
     }
   }
 
-  if (!showGuides) return;
   // Detected objects: thin corner brackets and a small label.
   ctx.strokeStyle = ctx.fillStyle = "rgba(255,255,255,0.35)";
   ctx.lineWidth = 1;
@@ -666,9 +597,6 @@ function draw() {
     if (!h.tips) continue;
     ctx.fillStyle = "rgba(255,255,255,0.45)";
     for (const t of h.tips) { ctx.beginPath(); ctx.arc(t.x, t.y, 2, 0, Math.PI * 2); ctx.fill(); }
-    ctx.strokeStyle = h.web ? "rgba(255,255,255,0.9)" : "rgba(255,255,255,0.3)";
-    ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.arc(h.aim.o.x, h.aim.o.y, h.web ? 9 : 6, 0, Math.PI * 2); ctx.stroke();
   }
 }
 
@@ -682,10 +610,6 @@ function loop(now) {
     if (detector && frameCount++ % DETECT_EVERY === 0) detect(detector.detectForVideo(video, now));
     track(landmarker.detectForVideo(video, now));
     requestDepth(now);
-    if (segmenter && suitOn) {
-      poseLm = poser?.detectForVideo(video, now).landmarks[0] ?? null;
-      segmenter.segmentForVideo(video, now, segment); // masks are only valid inside the callback
-    }
   }
   update(dt);
   draw();

@@ -7,7 +7,7 @@
 // 9 cm, so its size in pixels says how far away it is, and the depth map says what
 // disparity that distance has.
 
-export const HFOV = (90 * Math.PI) / 180; // the camera's horizontal field of view: a guess between laptop webcams and ultrawides
+export const HFOV = (110 * Math.PI) / 180; // the camera's horizontal field of view: an ultrawide front camera (122° diagonal, 16:9)
 const PALM = 0.09;                        // wrist → middle knuckle, m
 const WRIST = 0, MIDDLE_MCP = 9, PALM_PTS = [0, 5, 9, 13, 17];
 
