@@ -71,6 +71,66 @@ export function rayToEdge(o, d, W, H) {
   return { x: clamp(ox + d.x * t, 0, W), y: clamp(oy + d.y * t, 0, H) };
 }
 
+/** Detector box (video px) → screen rect {x, y, w, h}, same cover + mirror as toScreen. */
+export function boxToScreen(bb, vw, vh, W, H, mirror = true) {
+  const a = toScreen({ x: bb.originX / vw, y: bb.originY / vh }, vw, vh, W, H, mirror);
+  const b = toScreen({ x: (bb.originX + bb.width) / vw, y: (bb.originY + bb.height) / vh }, vw, vh, W, H, mirror);
+  return { x: Math.min(a.x, b.x), y: a.y, w: Math.abs(b.x - a.x), h: b.y - a.y };
+}
+
+const contains = (b, p) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
+
+/** Ray (origin o, unit d) vs rect: distances where it enters and leaves, or null on a miss. */
+export function rayBox(o, d, b) {
+  let near = -Infinity, far = Infinity;
+  for (const [p, v, lo, hi] of [[o.x, d.x, b.x, b.x + b.w], [o.y, d.y, b.y, b.y + b.h]]) {
+    if (Math.abs(v) < 1e-9) { if (p < lo || p > hi) return null; continue; }
+    const t1 = (lo - p) / v, t2 = (hi - p) / v;
+    near = Math.max(near, Math.min(t1, t2));
+    far = Math.min(far, Math.max(t1, t2));
+  }
+  return near <= far && far >= 0 ? { near, far } : null;
+}
+
+/**
+ * The object the web hits: the nearest box along the ray. Boxes around the hand itself
+ * (you, or a cup you are holding) are skipped. The hit lands 40% into the box along the
+ * ray, since a box's edge is usually air around the object. Returns
+ * { point, index, u, v } with u, v the hit's position inside the box (0..1), or null.
+ */
+export function pickTarget(o, d, boxes, minDist = 40) {
+  let best = null;
+  boxes.forEach((b, index) => {
+    if (contains(b, o)) return;
+    const hit = rayBox(o, d, b);
+    if (!hit || hit.near < minDist || (best && hit.near >= best.near)) return;
+    best = { near: hit.near, far: hit.far, index };
+  });
+  if (!best) return null;
+  const b = boxes[best.index], t = best.near + 0.4 * (best.far - best.near);
+  const point = { x: o.x + d.x * t, y: o.y + d.y * t };
+  return { point, index: best.index, u: (point.x - b.x) / b.w, v: (point.y - b.y) / b.h };
+}
+
+export function iou(a, b) {
+  const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  if (w <= 0 || h <= 0) return 0;
+  const inter = w * h;
+  return inter / (a.w * a.h + b.w * b.h - inter);
+}
+
+/** Finds the same object in a new set of detections: same label, best overlap above 0.2. */
+export function matchBox(box, label, dets) {
+  let best = null, bestIou = 0.2;
+  for (const d of dets) {
+    if (d.label !== label) continue;
+    const s = iou(box, d.box);
+    if (s > bestIou) { best = d; bestIou = s; }
+  }
+  return best;
+}
+
 /** The little web that splats where the strand hits: spokes fanned back toward the shooter, two rings. */
 export function makeSplat(at, inward, rand = Math.random) {
   const base = Math.atan2(inward.y, inward.x);

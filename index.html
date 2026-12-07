@@ -93,7 +93,7 @@
 <div class="hud" id="hint" hidden>
   <div id="howto">fold middle + ring fingers to shoot &nbsp;·&nbsp; relax your hand to let go</div>
   <div id="controls" class="label">
-    <button id="clearBtn">clear</button>·<button id="dotsBtn">dots on</button>·<button id="soundBtn">sound on</button>·<label>mute<input id="tone" type="range" min="0" max="100" value="0"></label>
+    <button id="clearBtn">clear</button>·<button id="guidesBtn">guides on</button>·<button id="soundBtn">sound on</button>·<label>mute<input id="tone" type="range" min="0" max="100" value="0"></label>
   </div>
 </div>
 
@@ -105,18 +105,22 @@
 </section>
 
 <script type="module">
-import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+import { FilesetResolver, HandLandmarker, ObjectDetector } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 import {
   SHOT_SPEED, isShooterPose, makeDebounce, toScreen, handAim, rayToEdge, makeSplat, fade, Rope,
+  boxToScreen, pickTarget, matchBox,
 } from "./web.js";
 
 const $ = (id) => document.getElementById(id);
 const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
 const MAX_WEBS = 16, TIPS = [4, 8, 12, 16, 20];
+const DETECT_EVERY = 3; // object detection is the slow part; every 3rd camera frame (~10/s) is plenty
 
-let landmarker, W = 0, H = 0, lastVideoTime = -1, lastNow = 0, showDots = true, shots = 0;
+let landmarker, detector, W = 0, H = 0, lastVideoTime = -1, lastNow = 0, frameCount = 0;
+let showGuides = true, shots = 0;
 const hands = new Map(); // handedness label → { pose, aim, tips, web }
-let webs = [];           // { phase: flying|attached|loose, start, dir, travelled, length, target, hand, rope, splat, age }
+let objects = [];        // latest detections: { label, box: screen rect }
+let webs = [];           // { phase: flying|attached|loose, start, dir, travelled, length, target, anchor, obj, hand, rope, splat, age }
 
 function clearWebs() {
   webs = [];
@@ -169,10 +173,10 @@ function thwip() {
 
 // ---- controls (buttons for iPad, keys for laptops) ----
 
-function toggleDots() { showDots = !showDots; $("dotsBtn").textContent = `dots ${showDots ? "on" : "off"}`; }
+function toggleGuides() { showGuides = !showGuides; $("guidesBtn").textContent = `guides ${showGuides ? "on" : "off"}`; }
 function toggleSound() { soundOn = !soundOn; $("soundBtn").textContent = `sound ${soundOn ? "on" : "off"}`; }
 $("clearBtn").onclick = clearWebs;
-$("dotsBtn").onclick = toggleDots;
+$("guidesBtn").onclick = toggleGuides;
 $("soundBtn").onclick = toggleSound;
 
 // mute slider: 0 = true color, 100 = gray and dim (the webs stand out most). Remembered per device.
@@ -187,7 +191,7 @@ tone.oninput = applyTone;
 applyTone();
 addEventListener("keydown", (e) => {
   if (e.key === "c") clearWebs();
-  if (e.key === "h") toggleDots();
+  if (e.key === "h") toggleGuides();
   if (e.key === "m") toggleSound();
 });
 
@@ -196,6 +200,11 @@ addEventListener("keydown", (e) => {
 const MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
 const landmarkerOptions = (delegate) => ({
   baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: "VIDEO", numHands: 2,
+});
+// EfficientDet-Lite0: the 80 COCO objects (cup, bottle, chair, laptop, tv, book, plant, …).
+const OBJECT_MODEL = "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite";
+const detectorOptions = (delegate) => ({
+  baseOptions: { modelAssetPath: OBJECT_MODEL, delegate }, runningMode: "VIDEO", scoreThreshold: 0.4, maxResults: 6,
 });
 
 $("start").onclick = async () => {
@@ -215,8 +224,14 @@ $("start").onclick = async () => {
       FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"),
     ]);
     // GPU is much faster; fall back to CPU where WebGL init fails (some older iPads).
-    landmarker = await HandLandmarker.createFromOptions(vision, landmarkerOptions("GPU"))
-      .catch(() => HandLandmarker.createFromOptions(vision, landmarkerOptions("CPU")));
+    [landmarker, detector] = await Promise.all([
+      HandLandmarker.createFromOptions(vision, landmarkerOptions("GPU"))
+        .catch(() => HandLandmarker.createFromOptions(vision, landmarkerOptions("CPU"))),
+      // Without the detector the webs still stick to the screen edges.
+      ObjectDetector.createFromOptions(vision, detectorOptions("GPU"))
+        .catch(() => ObjectDetector.createFromOptions(vision, detectorOptions("CPU")))
+        .catch(() => null),
+    ]);
     video.srcObject = stream;
     await video.play();
     $("intro").hidden = true;
@@ -243,11 +258,14 @@ function smooth(prev, next, a = 0.5) {
 }
 
 function shoot(h) {
-  const target = rayToEdge(h.aim.o, h.aim.d, W, H);
+  // An object in the line of fire if there is one, else the screen edge.
+  const hit = pickTarget(h.aim.o, h.aim.d, objects.map((o) => o.box));
+  const target = hit ? hit.point : rayToEdge(h.aim.o, h.aim.d, W, H);
+  const obj = hit && { ...objects[hit.index], u: hit.u, v: hit.v };
   const start = { ...h.aim.o };
   const web = {
     phase: "flying", start, dir: { ...h.aim.d }, travelled: 0,
-    length: Math.hypot(target.x - start.x, target.y - start.y), target, hand: h,
+    length: Math.hypot(target.x - start.x, target.y - start.y), target, anchor: { ...target }, obj, hand: h,
   };
   h.web = web;
   webs.push(web);
@@ -285,18 +303,38 @@ function track(result) {
   $("statusText").textContent = n ? `${n} hand${n > 1 ? "s" : ""}` : "show your hand";
 }
 
-function update(dt) {
+function detect(result) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  objects = result.detections.map((d) => ({
+    label: d.categories[0]?.categoryName ?? "object",
+    box: boxToScreen(d.boundingBox, vw, vh, W, H),
+  }));
+  // Webs stuck to an object follow it. If it is lost, the web stays where it last was.
   for (const w of webs) {
+    const m = w.obj && matchBox(w.obj.box, w.obj.label, objects);
+    if (m) w.obj.box = m.box;
+  }
+}
+
+function update(dt) {
+  const ease = 1 - Math.exp(-15 * dt); // detections come ~10/s; glide between them
+  for (const w of webs) {
+    if (w.obj) {
+      const b = w.obj.box;
+      w.anchor.x += (b.x + w.obj.u * b.w - w.anchor.x) * ease;
+      w.anchor.y += (b.y + w.obj.v * b.h - w.anchor.y) * ease;
+    }
     if (w.phase === "flying") {
       w.travelled += SHOT_SPEED * dt;
       if (w.travelled >= w.length) {
         const end = w.hand ? w.hand.aim.o : w.start;
-        w.rope = new Rope(w.target, end);
-        w.splat = makeSplat(w.target, { x: -w.dir.x, y: -w.dir.y });
+        w.rope = new Rope(w.anchor, end);
+        w.splat = makeSplat({ ...w.anchor }, { x: -w.dir.x, y: -w.dir.y }); // a copy: draw() shifts it by how far the anchor moved
         w.phase = w.hand ? "attached" : "loose";
         w.age = 0;
       }
     } else {
+      w.rope.pts[0].x = w.anchor.x; w.rope.pts[0].y = w.anchor.y; // Rope never moves point 0 itself
       w.rope.step(dt, w.phase === "attached" ? w.hand.aim.o : null);
       if (w.phase === "loose") w.age += dt;
     }
@@ -352,11 +390,28 @@ function draw() {
       ctx.lineWidth = 1.4;
       strand(w.rope.pts);
       ctx.strokeStyle = `rgba(255,255,255,${0.7 * alpha})`;
+      ctx.save();
+      ctx.translate(w.anchor.x - w.splat.at.x, w.anchor.y - w.splat.at.y); // splat rides along with its object
       splat(w.splat);
+      ctx.restore();
     }
   }
 
-  if (!showDots) return;
+  if (!showGuides) return;
+  // Detected objects: thin corner brackets and a small label.
+  ctx.strokeStyle = ctx.fillStyle = "rgba(255,255,255,0.35)";
+  ctx.lineWidth = 1;
+  ctx.font = "300 10px ui-sans-serif, system-ui, sans-serif";
+  for (const { label, box: { x, y, w, h } } of objects) {
+    const k = Math.min(14, w / 4, h / 4);
+    ctx.beginPath();
+    ctx.moveTo(x, y + k); ctx.lineTo(x, y); ctx.lineTo(x + k, y);
+    ctx.moveTo(x + w - k, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + k);
+    ctx.moveTo(x + w, y + h - k); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w - k, y + h);
+    ctx.moveTo(x + k, y + h); ctx.lineTo(x, y + h); ctx.lineTo(x, y + h - k);
+    ctx.stroke();
+    ctx.fillText(label, x, y - 6);
+  }
   for (const h of hands.values()) {
     if (!h.tips) continue;
     ctx.fillStyle = "rgba(255,255,255,0.45)";
@@ -374,6 +429,7 @@ function loop(now) {
   // Gestures run once per new camera frame, so debounce counts frames, not screen refreshes.
   if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
     lastVideoTime = video.currentTime;
+    if (detector && frameCount++ % DETECT_EVERY === 0) detect(detector.detectForVideo(video, now));
     track(landmarker.detectForVideo(video, now));
   }
   update(dt);

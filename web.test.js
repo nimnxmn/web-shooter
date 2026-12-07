@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   isShooterPose, makeDebounce, toScreen, handAim, rayToEdge, makeSplat, fade, Rope,
+  boxToScreen, rayBox, pickTarget, iou, matchBox,
 } from "./web.js";
 
 // Synthetic upright hand (fingers pointing up, wrist at the bottom), normalized coords.
@@ -99,4 +100,43 @@ test("released rope ends up hanging below the anchor", () => {
   const end = rope.pts[rope.n];
   assert.deepEqual(rope.pts[0], { x: 0, y: 0 });
   assert.ok(Math.abs(end.x) < 30 && end.y > 270, `end at ${end.x}, ${end.y}`);
+});
+
+test("boxToScreen mirrors detector boxes into screen rects", () => {
+  // 100×100 video on a 100×100 screen: a box on the left of the video lands on the right.
+  assert.deepEqual(boxToScreen({ originX: 10, originY: 20, width: 30, height: 40 }, 100, 100, 100, 100),
+    { x: 60, y: 20, w: 30, h: 40 });
+});
+
+test("rayBox finds entry and exit, misses and boxes behind", () => {
+  const box = { x: 100, y: 0, w: 50, h: 100 };
+  assert.deepEqual(rayBox({ x: 0, y: 50 }, { x: 1, y: 0 }, box), { near: 100, far: 150 });
+  assert.equal(rayBox({ x: 0, y: 150 }, { x: 1, y: 0 }, box), null);
+  assert.equal(rayBox({ x: 0, y: 50 }, { x: -1, y: 0 }, box), null);
+});
+
+test("pickTarget hits the nearest box, 40% in", () => {
+  const near = { x: 100, y: 0, w: 50, h: 100 }, far = { x: 300, y: 0, w: 50, h: 100 };
+  const hit = pickTarget({ x: 0, y: 50 }, { x: 1, y: 0 }, [far, near]);
+  assert.equal(hit.index, 1);
+  assert.deepEqual(hit.point, { x: 120, y: 50 });
+  assert.ok(Math.abs(hit.u - 0.4) < 1e-9 && Math.abs(hit.v - 0.5) < 1e-9);
+});
+
+test("pickTarget skips the box around the hand and returns null on a miss", () => {
+  const you = { x: -50, y: 0, w: 200, h: 100 }, cup = { x: 300, y: 40, w: 20, h: 20 };
+  assert.equal(pickTarget({ x: 0, y: 50 }, { x: 1, y: 0 }, [you, cup]).index, 1);
+  assert.equal(pickTarget({ x: 0, y: 50 }, { x: 0, y: -1 }, [you, cup]), null);
+});
+
+test("matchBox follows the same object, ignores other labels", () => {
+  const cup = { x: 0, y: 0, w: 10, h: 10 };
+  const dets = [
+    { label: "bottle", box: { x: 0, y: 0, w: 10, h: 10 } },
+    { label: "cup", box: { x: 3, y: 0, w: 10, h: 10 } },
+    { label: "cup", box: { x: 50, y: 50, w: 10, h: 10 } },
+  ];
+  assert.equal(matchBox(cup, "cup", dets), dets[1]);
+  assert.equal(matchBox(cup, "cup", dets.slice(2)), null);
+  assert.equal(iou(cup, cup), 1);
 });
