@@ -70,6 +70,18 @@
     transition: color .2s;
   }
   #controls button:hover, #controls button:active { color: var(--fg); }
+  #controls label {
+    display: inline-flex; align-items: center; gap: 10px; padding: 10px 12px; color: var(--dim);
+    pointer-events: auto;
+  }
+  #tone { -webkit-appearance: none; appearance: none; width: 96px; height: 24px; background: none; cursor: pointer; }
+  #tone::-webkit-slider-runnable-track { height: 1px; background: var(--line); }
+  #tone::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 14px; height: 14px; margin-top: -6.5px;
+    border: 0; border-radius: 50%; background: var(--fg);
+  }
+  #tone::-moz-range-track { height: 1px; background: var(--line); }
+  #tone::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: 50%; background: var(--fg); }
 </style>
 </head>
 <body>
@@ -81,7 +93,7 @@
 <div class="hud" id="hint" hidden>
   <div id="howto">fold middle + ring fingers to shoot &nbsp;·&nbsp; relax your hand to let go</div>
   <div id="controls" class="label">
-    <button id="clearBtn">clear</button>·<button id="dotsBtn">dots on</button>·<button id="soundBtn">sound on</button>
+    <button id="clearBtn">clear</button>·<button id="dotsBtn">dots on</button>·<button id="soundBtn">sound on</button>·<label>mute<input id="tone" type="range" min="0" max="100" value="0"></label>
   </div>
 </div>
 
@@ -162,6 +174,17 @@ function toggleSound() { soundOn = !soundOn; $("soundBtn").textContent = `sound 
 $("clearBtn").onclick = clearWebs;
 $("dotsBtn").onclick = toggleDots;
 $("soundBtn").onclick = toggleSound;
+
+// mute slider: 0 = true color, 100 = gray and dim (the webs stand out most). Remembered per device.
+const tone = $("tone");
+function applyTone() {
+  const m = tone.value / 100;
+  video.style.filter = m ? `saturate(${1 - m}) brightness(${1 - 0.45 * m})` : "";
+  localStorage.setItem("thwip.mute", tone.value);
+}
+tone.value = localStorage.getItem("thwip.mute") ?? 0;
+tone.oninput = applyTone;
+applyTone();
 addEventListener("keydown", (e) => {
   if (e.key === "c") clearWebs();
   if (e.key === "h") toggleDots();

@@ -6,7 +6,8 @@ hold the line: move closer and it sags, pull back and it pays out. Relax your ha
 swings free, then fades. Runs entirely in the browser; the video never leaves the device.
 
 Each shot plays a synthesized "thwip" (band-passed noise sweeping down; no audio files).
-Bottom bar: clear · hand dots · sound. Keys on a laptop: `c` · `h` · `m`.
+Bottom bar: clear · hand dots · sound · mute (slide right to gray and dim the camera so the
+webs stand out; remembered on the device). Keys on a laptop: `c` · `h` · `m`.
 
 ## iPad / iPhone
 
