@@ -1,0 +1,8 @@
+{
+  "name": "web-shooter",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}
