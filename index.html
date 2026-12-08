@@ -86,6 +86,9 @@
   input[type=range]::-moz-range-track { height: 1px; background: var(--line); }
   input[type=range]::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: 50%; background: var(--fg); }
   #zoomVal { min-width: 4ch; text-align: left; }
+  /* [DBG-perf] debug panel, only with ?debug */
+  #debug { top: 44px; left: 0; font: 11px/1.6 ui-monospace, Menlo, Consolas, monospace; white-space: pre; pointer-events: auto; text-shadow: 0 0 3px #000, 0 0 3px #000; }
+  #debug button { font: inherit; color: var(--fg); background: rgba(0,0,0,.45); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; margin: 8px 6px 0 0; cursor: pointer; }
 </style>
 </head>
 <body>
@@ -94,10 +97,11 @@
 
 <div class="hud label" id="brand" hidden>thwip</div>
 <div class="hud label" id="status" hidden><span id="statusText">loading</span><i></i></div>
+<div class="hud" id="debug" hidden><div id="debugStats">measuring…</div><div><button id="dbgRes">1080p</button><button id="dbgDepth">depth on</button><button id="dbgObjects">objects on</button><button id="dbgTake">thwip: both</button></div></div><!-- [DBG-perf] -->
 <div class="hud" id="hint" hidden>
   <div id="howto">fold middle + ring fingers to shoot &nbsp;·&nbsp; relax your hand to let go</div>
   <div id="controls" class="label">
-    <button id="soundBtn">sound on</button>·<label>zoom<input id="zoom" type="range" min="1" max="4" step="0.05" value="2"><span id="zoomVal">2.0×</span></label>·<label>color<input id="tone" type="range" min="0" max="100" value="0">gray</label>
+    <button id="soundBtn">sound on</button>·<label>zoom<input id="zoom" type="range" min="1" max="2" step="0.05" value="2"><span id="zoomVal">2.0×</span></label>·<label>color<input id="tone" type="range" min="0" max="100" value="0">gray</label>
   </div>
 </div>
 
@@ -119,8 +123,9 @@ import { focal, handDistance, aimTilt, palmCenter, sampleDisparity, depthScale, 
 const $ = (id) => document.getElementById(id);
 const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
 const MAX_WEBS = 16, TIPS = [4, 8, 12, 16, 20];
-const DETECT_EVERY = 3; // object detection is the slow part; every 3rd camera frame (~10/s) is plenty
+const DETECT_EVERY = 6; // object detection is the slowest model; ~5/s is enough to follow a moved object (hits come from depth)
 
+let objectsDue = false; // object detection gets a screen refresh of its own
 let landmarker, detector, W = 0, H = 0, lastVideoTime = -1, lastNow = 0, frameCount = 0;
 let shots = 0;
 const hands = new Map(); // handedness label → { pose, aim, tips, web }
@@ -209,7 +214,8 @@ function thwip(x) {
   if (!soundOn || audio?.state !== "running") return;
   const takes = samples?.thwip;
   if (!takes?.length) return synthThwip();
-  const take = takes[Math.floor(Math.random() * takes.length)];
+  const pool = takeMode ? takes.slice(takeMode - 1, takeMode) : takes; // [DBG-perf] one take only, from the debug panel
+  const take = pool[Math.floor(Math.random() * pool.length)];
   play(take, { rate: 0.94 + Math.random() * 0.14, gain: 0.85 + Math.random() * 0.15, pan: panAt(x, W) });
 }
 
@@ -281,7 +287,7 @@ let zoom = 1, camZoom = 1; // zoom: digital, applied on screen; camZoom: the cam
 function setupZoom(track) {
   const caps = track.getCapabilities?.().zoom;
   const cam = caps && caps.min > 0 && caps.max > caps.min ? caps : null;
-  zoomInput.max = cam ? Math.min(cam.max / cam.min, 5) : 4;
+  zoomInput.max = cam ? Math.min(cam.max / cam.min, 2) : 2;
   zoomInput.value = Math.min(+localStorage.getItem("thwip.zoomLevel") || 2, +zoomInput.max);
   const apply = () => {
     const z = +zoomInput.value;
@@ -293,6 +299,7 @@ function setupZoom(track) {
   };
   zoomInput.oninput = () => { apply(); localStorage.setItem("thwip.zoomLevel", zoomInput.value); };
   apply();
+  camTrack = track; applyZoom = apply; // [DBG-perf]
 }
 
 addEventListener("keydown", (e) => {
@@ -414,8 +421,11 @@ function track(result) {
     const tilt = aimTilt(lm, vw, vh);
     h.tilt = h.tilt === undefined ? tilt : h.tilt + (tilt - h.tilt) * 0.5;
     h.tips = TIPS.map((t) => pts[t]);
-    h.pose = h.debounce(isShooterPose(lm, vw, vh));
-    if (h.pose && !h.web) shoot(h);
+    const raw = isShooterPose(lm, vw, vh);
+    if (raw && !h.raw) h.rawAt = performance.now(); // [DBG-perf]
+    h.raw = raw;
+    h.pose = h.debounce(raw);
+    if (h.pose && !h.web) { shoot(h); perf.lastShot = performance.now() - h.rawAt; } // [DBG-perf]
     if (!h.pose && h.web) release(h);
   });
   for (const [key, h] of hands) if (!seen.has(key)) { release(h); hands.delete(key); }
@@ -471,7 +481,7 @@ function update(dt) {
 // doesn't move much). Each map is calibrated with the hands seen in the frame it was
 // made from, whose distance is known from their size (depth.js).
 
-const DEPTH_W = 320, DEPTH_EVERY = 300; // px wide; ms between maps at least
+const DEPTH_W = 320, DEPTH_EVERY = 1000; // px wide; ms between maps at least (the room barely moves; less CPU without WebGPU)
 const depthCanvas = document.createElement("canvas"), dctx = depthCanvas.getContext("2d", { willReadFrequently: true });
 let depthWorker = null, depthState = "off", depthBusy = false, depthLast = 0;
 let depthMap = null, depthScaleNow = null, depthHands = [];
@@ -480,15 +490,20 @@ function startDepth() {
   depthState = "loading";
   depthWorker = new Worker("./depth-worker.js", { type: "module" });
   depthWorker.onmessage = ({ data }) => {
-    if (data.ready) depthState = "ready";
+    if (data.ready) { depthState = "ready"; depthDevice = data.device; } // [DBG-perf] device
     else if (data.error) { depthState = "failed"; depthWorker.terminate(); }
-    else { depthBusy = false; if (data.disparity) onDepth(data); }
+    else {
+      depthBusy = false;
+      if (data.ms) { perf.depthMs += data.ms; perf.depthRuns++; } // [DBG-perf]
+      if (data.disparity && depthOn) onDepth(data);
+    }
   };
   depthWorker.onerror = () => { depthState = "failed"; };
 }
 
 function requestDepth(now) {
-  if (depthState !== "ready" || depthBusy || now - depthLast < DEPTH_EVERY) return;
+  if (!depthOn || depthState !== "ready" || depthBusy || now - depthLast < DEPTH_EVERY) return; // [DBG-perf] depthOn
+  const t0 = performance.now(); // [DBG-perf]
   const vw = video.videoWidth, vh = video.videoHeight, w = DEPTH_W, h = Math.round((DEPTH_W * vh) / vw);
   if (depthCanvas.width !== w || depthCanvas.height !== h) { depthCanvas.width = w; depthCanvas.height = h; }
   dctx.drawImage(video, 0, 0, w, h);
@@ -496,6 +511,7 @@ function requestDepth(now) {
   depthHands = [...hands.values()].map((hand) => hand.lm); // the hands in this very frame, for calibration
   depthBusy = true; depthLast = now;
   depthWorker.postMessage({ image: img.data, w, h }, [img.data.buffer]);
+  perf.grab += performance.now() - t0; perf.grabRuns++; // [DBG-perf]
 }
 
 function onDepth({ disparity, w, h }) {
@@ -603,16 +619,78 @@ function draw() {
 function loop(now) {
   requestAnimationFrame(loop);
   const dt = Math.min((now - lastNow) / 1000 || 0, 1 / 30);
+  if (lastNow) perf.worst = Math.max(perf.worst, now - lastNow); // [DBG-perf]
+  perf.renders++; // [DBG-perf]
   lastNow = now;
   // Gestures run once per new camera frame, so debounce counts frames, not screen refreshes.
-  if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+  // Object detection, the slowest model, gets a refresh of its own: stacked onto the hand's
+  // frame it made that frame 3–5× longer (a visible hitch). A camera frame arriving
+  // meanwhile is picked up on the next refresh.
+  if (objectsDue) runObjects(now);
+  else if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
     lastVideoTime = video.currentTime;
-    if (detector && frameCount++ % DETECT_EVERY === 0) detect(detector.detectForVideo(video, now));
-    track(landmarker.detectForVideo(video, now));
+    perf.frames++; // [DBG-perf]
+    if (frameCount++ % DETECT_EVERY === 0) objectsDue = true;
+    track(timed("hand", () => landmarker.detectForVideo(video, now))); // [DBG-perf] timed
     requestDepth(now);
   }
-  update(dt);
-  draw();
+  timed("draw", () => { update(dt); draw(); }); // [DBG-perf] timed
+  debugTick(now); // [DBG-perf]
+}
+
+function runObjects(now) {
+  objectsDue = false;
+  if (!detector || !objectsOn) return; // [DBG-perf] objectsOn
+  detect(timed("objects", () => detector.detectForVideo(video, now))); // [DBG-perf] timed
+  perf.objectRuns++; // [DBG-perf]
+}
+
+// ---- [DBG-perf] debug panel: open the page with ?debug ----
+// Where the time goes on this device, and switches to rule one suspect in or out at a time.
+// Remove everything tagged [DBG-perf] once the stutter is found.
+const DEBUG = new URLSearchParams(location.search).has("debug");
+const perf = { frames: 0, renders: 0, hand: 0, objects: 0, objectRuns: 0, grab: 0, grabRuns: 0, draw: 0, worst: 0, depthMs: 0, depthRuns: 0, lastShot: null, since: 0 };
+let camTrack = null, applyZoom = null, depthOn = true, objectsOn = true, takeMode = 0, hiRes = true, depthDevice = "?";
+function timed(key, fn) { const t = performance.now(), r = fn(); perf[key] += performance.now() - t; return r; }
+
+function debugTick(now) {
+  if (!DEBUG) return;
+  if (!perf.since) { perf.since = now; return; }
+  if (now - perf.since < 1000) return;
+  const s = (now - perf.since) / 1000, avg = (k, n) => (n ? (perf[k] / n).toFixed(1) : "-");
+  const lat = audio ? (((audio.baseLatency || 0) + (audio.outputLatency || 0)) * 1000).toFixed(0) : "-";
+  $("debugStats").textContent = [
+    `camera ${(perf.frames / s).toFixed(0)} fps · screen ${(perf.renders / s).toFixed(0)} fps · worst frame ${perf.worst.toFixed(0)} ms`,
+    `hand ${avg("hand", perf.frames)} ms/frame · objects ${avg("objects", perf.objectRuns)} ms, ${(perf.objectRuns / s).toFixed(0)}/s`,
+    `depth grab ${avg("grab", perf.grabRuns)} ms · update+draw ${avg("draw", perf.renders)} ms`,
+    `depth model: ${depthOn ? depthDevice : "off"} · ${avg("depthMs", perf.depthRuns)} ms per map`,
+    `video ${video.videoWidth}×${video.videoHeight} · audio latency ${lat} ms`,
+    `last shot: pose → fire ${perf.lastShot == null ? "-" : perf.lastShot.toFixed(0) + " ms"}`,
+  ].join("\n");
+  Object.assign(perf, { frames: 0, renders: 0, hand: 0, objects: 0, objectRuns: 0, grab: 0, grabRuns: 0, draw: 0, worst: 0, depthMs: 0, depthRuns: 0, since: now });
+}
+
+if (DEBUG) {
+  $("debug").hidden = false;
+  $("dbgRes").onclick = () => {
+    hiRes = !hiRes;
+    $("dbgRes").textContent = hiRes ? "1080p" : "720p";
+    camTrack?.applyConstraints({ width: { ideal: hiRes ? 1920 : 1280 }, height: { ideal: hiRes ? 1080 : 720 } }).then(() => applyZoom?.()).catch(() => {});
+  };
+  $("dbgDepth").onclick = () => {
+    depthOn = !depthOn;
+    if (!depthOn) depthMap = null; // shots fall back to objects / screen edges
+    $("dbgDepth").textContent = `depth ${depthOn ? "on" : "off"}`;
+  };
+  $("dbgObjects").onclick = () => {
+    objectsOn = !objectsOn;
+    if (!objectsOn) objects = [];
+    $("dbgObjects").textContent = `objects ${objectsOn ? "on" : "off"}`;
+  };
+  $("dbgTake").onclick = () => {
+    takeMode = (takeMode + 1) % 3;
+    $("dbgTake").textContent = `thwip: ${["both", "THWIP", "swing"][takeMode]}`;
+  };
 }
 </script>
 </body>

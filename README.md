@@ -16,7 +16,7 @@ panned to where they happen, through a short synthetic room. CC0 recordings from
 freesound.org, see [sounds/CREDITS.md](sounds/CREDITS.md); the silence in front of each
 file is skipped so the sound doesn't lag the shot. Until they load, the shot is synthesized.
 Fingertip dots and boxes around detected objects are always shown. Bottom bar: sound ·
-zoom (starts at 2×, an ultrawide front camera brought to a normal view; the camera's own
+zoom 1–2× (starts at 2×, an ultrawide front camera brought to a normal view; the camera's own
 zoom where it has one, else a digital crop of a 1080p picture) ·
 color ↔ gray (slide right to gray and dim the camera so the webs stand out). Zoom and color
 are remembered on the device. Key on a laptop: `m` for sound.
@@ -36,13 +36,14 @@ and can cut your hands out of frame.
    4 to let go) stops tracking flicker from firing or cutting the web.
 3. **Aim:** from the wrist toward the middle knuckle, smoothed.
 4. **Into the room:** Depth Anything V2 (small, transformers.js, in a worker; WebGPU or WASM)
-   makes a depth map of a 320 px copy of the frame about 3×/s. It is relative inverse depth,
+   makes a depth map of a 320 px copy of the frame about once a second (the room barely moves). It is relative inverse depth,
    so each map is calibrated with the hands in that frame: a palm is ~9 cm, so its size in
    pixels gives its distance (assuming an ultrawide's ~110° field of view). A shot is a 3D ray: the on-screen
    aim plus how far the hand tilts away from the camera (MediaPipe's z). It is marched into
    the room until it goes behind a surface; surfaces are 15 cm + 10% thick, so a ray passing
    behind you doesn't stop at you. Far hits get a smaller splat. Distances are rough.
-5. **Objects:** MediaPipe Object Detector (EfficientDet-Lite0) runs on every 3rd camera frame.
+5. **Objects:** MediaPipe Object Detector (EfficientDet-Lite0) runs every 6th camera frame, on a
+   screen refresh of its own so it never stacks onto hand tracking's frame (that was the hitch).
    A depth hit inside a box sticks to that object (boxes around the hand itself, i.e. you or
    a cup you hold, are skipped). Without depth, or when the 3D ray leaves the frame, the 2D
    ray hits the nearest box along it, landing 40% into the box since box edges are mostly
@@ -58,3 +59,7 @@ No build step. Serve the folder over HTTP (cameras need `localhost` or HTTPS):
 python -m http.server 8000   # then open http://localhost:8000
 npm test                      # gesture, physics, depth and sound tests (node --test)
 ```
+
+Open the page with `?debug` for a panel with fps, time per model, depth backend and speed,
+and how long a shot takes from pose to fire, plus switches to compare 1080p/720p, depth and
+object detection on/off, and one thwip take at a time.

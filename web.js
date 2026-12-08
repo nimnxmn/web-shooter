@@ -2,7 +2,7 @@
 // Landmarks are MediaPipe hand points {x, y, z}, normalized to the video frame
 // (z is on roughly the same scale as x).
 
-export const SHOT_SPEED = 3200; // px/s, how fast the web flies to the wall
+export const SHOT_SPEED = 5000; // px/s, how fast the web flies to the wall: about 0.2 s across a screen
 export const GRAVITY = 1800;    // px/s²
 const DAMPING = 0.99;
 
