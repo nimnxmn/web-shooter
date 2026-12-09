@@ -101,7 +101,7 @@
 <div class="hud" id="hint" hidden>
   <div id="howto">fold middle + ring fingers to shoot &nbsp;·&nbsp; relax your hand to let go</div>
   <div id="controls" class="label">
-    <button id="soundBtn">sound on</button>·<label>zoom<input id="zoom" type="range" min="1" max="2" step="0.05" value="2"><span id="zoomVal">2.0×</span></label>·<label>color<input id="tone" type="range" min="0" max="100" value="0">gray</label>
+    <button id="soundBtn">sound on</button>·<button id="suitBtn">suit off</button>·<label>zoom<input id="zoom" type="range" min="1" max="2" step="0.05" value="2"><span id="zoomVal">2.0×</span></label>·<label>color<input id="tone" type="range" min="0" max="100" value="0">gray</label>
   </div>
 </div>
 
@@ -112,21 +112,23 @@
 </section>
 
 <script type="module">
-import { FilesetResolver, HandLandmarker, ObjectDetector } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+import { FilesetResolver, HandLandmarker, ObjectDetector, ImageSegmenter, PoseLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 import {
   SHOT_SPEED, isShooterPose, makeDebounce, toScreen, handAim, rayToEdge, makeSplat, fade, Rope,
   boxToScreen, pickTarget, matchBox, boxAt,
 } from "./web.js";
 import { soundStart, panAt } from "./sound.js";
+import { suitMask, chestOf, suitFromPose, neckBaseOf } from "./suit.js";
 import { focal, handDistance, aimTilt, palmCenter, sampleDisparity, depthScale, marchRay } from "./depth.js";
 
 const $ = (id) => document.getElementById(id);
 const video = $("video"), canvas = $("canvas"), ctx = canvas.getContext("2d");
 const MAX_WEBS = 16, TIPS = [4, 8, 12, 16, 20];
+const SUIT_EVERY = 3; // the suit (pose + segment) every 3rd frame, never on an object frame; it trails the body a little
 const DETECT_EVERY = 6; // object detection is the slowest model; ~5/s is enough to follow a moved object (hits come from depth)
 
-let objectsDue = false; // object detection gets a screen refresh of its own
-let landmarker, detector, W = 0, H = 0, lastVideoTime = -1, lastNow = 0, frameCount = 0;
+let objectsDue = false, suitDue = false; // object detection and the suit each get a screen refresh of their own
+let landmarker, detector, vision, W = 0, H = 0, lastVideoTime = -1, lastNow = 0, frameCount = 0;
 let shots = 0;
 const hands = new Map(); // handedness label → { pose, aim, tips, web }
 let objects = [];        // latest detections: { label, box: screen rect }
@@ -268,6 +270,7 @@ function synthThwip() {
 
 function toggleSound() { soundOn = !soundOn; $("soundBtn").textContent = `sound ${soundOn ? "on" : "off"}`; }
 $("soundBtn").onclick = toggleSound;
+$("suitBtn").onclick = toggleSuit;
 
 // color ↔ gray slider: 0 = true color, 100 = gray and dim (the webs stand out most). Remembered per device.
 const tone = $("tone");
@@ -304,6 +307,7 @@ function setupZoom(track) {
 
 addEventListener("keydown", (e) => {
   if (e.key === "m") toggleSound();
+  if (e.key === "s") toggleSuit();
 });
 
 // ---- start ----
@@ -328,7 +332,8 @@ $("start").onclick = async () => {
   }
   btn.disabled = true; btn.textContent = "loading";
   try {
-    const [stream, vision] = await Promise.all([
+    let stream;
+    [stream, vision] = await Promise.all([
       navigator.mediaDevices.getUserMedia({
         video: { facingMode: "user", width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false, // sharp enough for a digital 2× crop
       }),
@@ -540,6 +545,173 @@ function depthShot(h) {
   return hit && { ...hit, z0 };
 }
 
+// ---- suit ----
+// Painted in video space at half resolution, then drawn over the screen with the
+// video's cover + mirror. Shading comes from the camera itself (grayscale, lifted,
+// multiplied in), so folds and shadows show through the suit.
+
+// The segmenter gets a 640 px copy of the frame: its mask comes back at the input's size, and
+// reading a 1080p mask back from the GPU took ~64 ms a frame (measured), more than the model.
+const SEG_W = 640, SUIT_STEP = 1, RED = "#d0142c", BLUE = "#2a4fd0";
+const canvas2d = () => { const c = document.createElement("canvas"); return [c, c.getContext("2d")]; };
+const [segCanvas, segCtx] = canvas2d();
+const [suitCanvas, sctx] = canvas2d(), [maskCanvas, mctx] = canvas2d();
+const [shadeCanvas, hctx] = canvas2d(), [panelCanvas, pctx] = canvas2d();
+let suitOn = false, suitReady = false, maskImage = null, chest = null, unit = 0, poseLm = null;
+let segmenter = null, poser = null, suitLoading = null;
+
+// Off by default; its two models load the first time it's switched on, so the app starts
+// as light as it is without it.
+const SUIT_MODEL = "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/1/selfie_multiclass_256x256.tflite";
+const POSE_MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+const segmenterOptions = (delegate) => ({
+  baseOptions: { modelAssetPath: SUIT_MODEL, delegate }, runningMode: "VIDEO",
+  outputCategoryMask: true, outputConfidenceMasks: false,
+});
+const poseOptions = (delegate) => ({
+  baseOptions: { modelAssetPath: POSE_MODEL, delegate }, runningMode: "VIDEO", numPoses: 1,
+});
+
+function loadSuit() {
+  suitLoading ??= Promise.all([
+    // Multiclass selfie segmenter: hair, body skin, face skin, clothes per pixel (see suit.js).
+    ImageSegmenter.createFromOptions(vision, segmenterOptions("GPU"))
+      .catch(() => ImageSegmenter.createFromOptions(vision, segmenterOptions("CPU"))),
+    // Pose: shoulders, elbows, hips, knees… → where the blue panels go. Without it the suit is all red.
+    PoseLandmarker.createFromOptions(vision, poseOptions("GPU"))
+      .catch(() => PoseLandmarker.createFromOptions(vision, poseOptions("CPU")))
+      .catch(() => null),
+  ]).then(([seg, pose]) => { segmenter = seg; poser = pose; });
+  return suitLoading;
+}
+
+function toggleSuit() {
+  if (!vision) return; // camera not started yet
+  suitOn = !suitOn;
+  suitReady = false;
+  const label = () => { $("suitBtn").textContent = `suit ${suitOn ? (segmenter ? "on" : "loading") : "off"}`; };
+  label();
+  if (suitOn && !segmenter) {
+    loadSuit().then(label, () => { suitOn = false; suitLoading = null; $("suitBtn").textContent = "suit unavailable"; });
+  }
+}
+
+function runSuit(now) {
+  suitDue = false;
+  if (!suitOn || !segmenter) return;
+  poseLm = timed("pose", () => poser?.detectForVideo(video, now).landmarks[0] ?? null); // [DBG-perf] timed
+  const w = SEG_W, h = Math.round((SEG_W * video.videoHeight) / video.videoWidth);
+  if (segCanvas.width !== w || segCanvas.height !== h) { segCanvas.width = w; segCanvas.height = h; }
+  segCtx.drawImage(video, 0, 0, w, h);
+  timed("seg", () => segmenter.segmentForVideo(segCanvas, now, segment)); // masks are only valid inside the callback
+  perf.suitRuns++; // [DBG-perf]
+}
+
+function segment(result) {
+  const cm = result.categoryMask;
+  const t0 = performance.now(); // [DBG-perf]
+  const cat = cm.getAsUint8Array();
+  perf.readback += performance.now() - t0; // [DBG-perf]
+  const t1 = performance.now(); // [DBG-perf]
+  const m = suitMask(cat, cm.width, cm.height, SUIT_STEP, neckBaseOf(poseLm));
+  perf.maskJs += performance.now() - t1; // [DBG-perf]
+  if (maskCanvas.width !== m.w || maskCanvas.height !== m.h) {
+    for (const c of [suitCanvas, maskCanvas, shadeCanvas, panelCanvas]) { c.width = m.w; c.height = m.h; }
+    maskImage = mctx.createImageData(m.w, m.h);
+  }
+  const px = maskImage.data;
+  for (let i = 0; i < m.alpha.length; i++) px[i * 4 + 3] = m.alpha[i];
+  mctx.putImageData(maskImage, 0, 0);
+
+  // The web pattern is centered on the chest so it moves with you; smoothed against jitter.
+  // From the shoulders when pose sees them, else guessed from the face.
+  const panels = suitFromPose(poseLm, m.w, m.h);
+  const at = panels ?? (m.face && { chest: chestOf(m.face), unit: m.face.w });
+  if (at) {
+    const a = chest ? 0.4 : 1;
+    chest = chest ? { x: chest.x + (at.chest.x - chest.x) * a, y: chest.y + (at.chest.y - chest.y) * a } : at.chest;
+    unit = unit ? unit + (at.unit - unit) * a : at.unit;
+  }
+  paintSuit(m.w, m.h, panels, !!at);
+  suitReady = true;
+}
+
+function paintSuit(w, h, panels, spider) {
+  const c = chest ?? { x: w / 2, y: h / 2 }, u = unit || w / 8;
+
+  // Blue panels on their own layer: blue ops add blue, red ops cut it back out.
+  pctx.clearRect(0, 0, w, h);
+  pctx.fillStyle = pctx.strokeStyle = BLUE;
+  pctx.lineCap = pctx.lineJoin = "round";
+  for (const op of panels?.ops ?? []) {
+    pctx.globalCompositeOperation = op.blue ? "source-over" : "destination-out";
+    pctx.beginPath();
+    op.pts.forEach((p, i) => (i ? pctx.lineTo(p.x, p.y) : pctx.moveTo(p.x, p.y)));
+    if (op.width) { pctx.lineWidth = op.width; pctx.stroke(); } else { pctx.closePath(); pctx.fill(); }
+  }
+
+  // Shading: the camera in grayscale, lifted so dark clothes still come out red.
+  hctx.globalCompositeOperation = "source-over";
+  hctx.drawImage(video, 0, 0, w, h);
+  hctx.globalCompositeOperation = "saturation"; hctx.fillStyle = "#808080"; hctx.fillRect(0, 0, w, h);
+  hctx.globalCompositeOperation = "screen"; hctx.fillStyle = "#6e6e6e"; hctx.fillRect(0, 0, w, h);
+
+  const g = sctx;
+  g.globalCompositeOperation = "source-over";
+  g.fillStyle = RED; g.fillRect(0, 0, w, h);
+  g.strokeStyle = g.fillStyle = "#111";
+  g.lineCap = g.lineJoin = "round";
+  suitWeb(g, c, u, Math.hypot(w, h));
+  if (spider) suitSpider(g, c, u * 0.55);
+  g.drawImage(panelCanvas, 0, 0); // over the web: the blue parts have none
+  g.globalCompositeOperation = "multiply";
+  g.drawImage(shadeCanvas, 0, 0);
+  g.globalCompositeOperation = "destination-in";
+  g.drawImage(maskCanvas, 0, 0);
+}
+
+// Spokes out from the chest, rings of segments bowing in toward it.
+function suitWeb(g, c, u, reach) {
+  const SPOKES = 16, gap = u * 0.45;
+  const ang = Array.from({ length: SPOKES + 1 }, (_, i) => (i / SPOKES) * Math.PI * 2);
+  g.lineWidth = Math.max(1, u * 0.03);
+  g.beginPath();
+  for (const a of ang) { g.moveTo(c.x, c.y); g.lineTo(c.x + Math.cos(a) * reach, c.y + Math.sin(a) * reach); }
+  for (let r = gap; r < reach; r += gap) {
+    g.moveTo(c.x + r, c.y);
+    for (let i = 1; i < ang.length; i++) {
+      const mid = (ang[i - 1] + ang[i]) / 2, rb = r * 0.88;
+      g.quadraticCurveTo(c.x + Math.cos(mid) * rb, c.y + Math.sin(mid) * rb, c.x + Math.cos(ang[i]) * r, c.y + Math.sin(ang[i]) * r);
+    }
+  }
+  g.stroke();
+}
+
+function suitSpider(g, c, s) {
+  const p = (x, y) => [c.x + x * s, c.y + y * s];
+  g.beginPath(); g.ellipse(...p(0, 0.05), 0.13 * s, 0.32 * s, 0, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.arc(...p(0, -0.36), 0.12 * s, 0, Math.PI * 2); g.fill();
+  g.lineWidth = 0.06 * s;
+  g.beginPath();
+  // [start, knee, foot] for the right side; the left side mirrors it
+  for (const leg of [[[0.08, -0.2], [0.38, -0.45], [0.42, -0.9]], [[0.1, -0.08], [0.48, -0.2], [0.62, -0.5]],
+                     [[0.1, 0.06], [0.48, 0.22], [0.62, 0.58]], [[0.08, 0.2], [0.38, 0.48], [0.44, 0.95]]]) {
+    for (const side of [1, -1]) {
+      const [a, b, f] = leg.map(([x, y]) => p(x * side, y));
+      g.moveTo(...a); g.lineTo(...b); g.lineTo(...f);
+    }
+  }
+  g.stroke();
+}
+
+function drawSuit() {
+  const vw = video.videoWidth, vh = video.videoHeight, s = Math.max(W / vw, H / vh) * zoom;
+  ctx.save();
+  ctx.translate(W, 0); ctx.scale(-1, 1); // mirrored, like the video
+  ctx.drawImage(suitCanvas, (W - vw * s) / 2, (H - vh * s) / 2, vw * s, vh * s);
+  ctx.restore();
+}
+
 // ---- drawing ----
 
 function strand(pts) {
@@ -572,6 +744,7 @@ function splat({ at, spokes, rings }) {
 
 function draw() {
   ctx.clearRect(0, 0, W, H);
+  if (suitOn && suitReady) drawSuit();
   ctx.lineCap = "round"; ctx.lineJoin = "round";
 
   for (const w of webs) {
@@ -624,15 +797,17 @@ function loop(now) {
   lastNow = now;
   // Gestures run once per new camera frame, so debounce counts frames, not screen refreshes.
   // Object detection, the slowest model, gets a refresh of its own: stacked onto the hand's
-  // frame it made that frame 3–5× longer (a visible hitch). A camera frame arriving
-  // meanwhile is picked up on the next refresh.
+  // frame it made that frame 3–5× longer (a visible hitch). So does the suit (segmenter +
+  // pose). A camera frame arriving meanwhile is picked up on the next refresh.
   if (objectsDue) runObjects(now);
+  else if (suitDue) runSuit(now);
   else if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
     lastVideoTime = video.currentTime;
     perf.frames++; // [DBG-perf]
     if (frameCount++ % DETECT_EVERY === 0) objectsDue = true;
     track(timed("hand", () => landmarker.detectForVideo(video, now))); // [DBG-perf] timed
     requestDepth(now);
+    suitDue = suitOn && frameCount % SUIT_EVERY === 2;
   }
   timed("draw", () => { update(dt); draw(); }); // [DBG-perf] timed
   debugTick(now); // [DBG-perf]
@@ -649,7 +824,7 @@ function runObjects(now) {
 // Where the time goes on this device, and switches to rule one suspect in or out at a time.
 // Remove everything tagged [DBG-perf] once the stutter is found.
 const DEBUG = new URLSearchParams(location.search).has("debug");
-const perf = { frames: 0, renders: 0, hand: 0, objects: 0, objectRuns: 0, grab: 0, grabRuns: 0, draw: 0, worst: 0, depthMs: 0, depthRuns: 0, lastShot: null, since: 0 };
+const perf = { frames: 0, renders: 0, hand: 0, objects: 0, objectRuns: 0, grab: 0, grabRuns: 0, draw: 0, worst: 0, depthMs: 0, depthRuns: 0, lastShot: null, since: 0, pose: 0, seg: 0, readback: 0, maskJs: 0, suitRuns: 0 };
 let camTrack = null, applyZoom = null, depthOn = true, objectsOn = true, takeMode = 0, hiRes = true, depthDevice = "?";
 function timed(key, fn) { const t = performance.now(), r = fn(); perf[key] += performance.now() - t; return r; }
 
@@ -663,11 +838,12 @@ function debugTick(now) {
     `camera ${(perf.frames / s).toFixed(0)} fps · screen ${(perf.renders / s).toFixed(0)} fps · worst frame ${perf.worst.toFixed(0)} ms`,
     `hand ${avg("hand", perf.frames)} ms/frame · objects ${avg("objects", perf.objectRuns)} ms, ${(perf.objectRuns / s).toFixed(0)}/s`,
     `depth grab ${avg("grab", perf.grabRuns)} ms · update+draw ${avg("draw", perf.renders)} ms`,
+    `suit: pose ${avg("pose", perf.suitRuns)} · segment ${avg("seg", perf.suitRuns)} (of which mask readback ${avg("readback", perf.suitRuns)}, mask js ${avg("maskJs", perf.suitRuns)}) ms`,
     `depth model: ${depthOn ? depthDevice : "off"} · ${avg("depthMs", perf.depthRuns)} ms per map`,
     `video ${video.videoWidth}×${video.videoHeight} · audio latency ${lat} ms`,
     `last shot: pose → fire ${perf.lastShot == null ? "-" : perf.lastShot.toFixed(0) + " ms"}`,
   ].join("\n");
-  Object.assign(perf, { frames: 0, renders: 0, hand: 0, objects: 0, objectRuns: 0, grab: 0, grabRuns: 0, draw: 0, worst: 0, depthMs: 0, depthRuns: 0, since: now });
+  Object.assign(perf, { frames: 0, renders: 0, hand: 0, objects: 0, objectRuns: 0, grab: 0, grabRuns: 0, draw: 0, worst: 0, depthMs: 0, depthRuns: 0, since: now, pose: 0, seg: 0, readback: 0, maskJs: 0, suitRuns: 0 });
 }
 
 if (DEBUG) {
